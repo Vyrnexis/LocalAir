@@ -30,7 +30,7 @@ from src.device import (
     update_ac_state,
 )
 from src.storage import LocalAirStore
-from src.web import LocalAirService, SettingsError
+from src.web import LocalAirService
 
 
 class ConfigTests(unittest.TestCase):
@@ -789,7 +789,7 @@ class SettingsServiceTests(unittest.TestCase):
         )
         for data, field in cases:
             with self.subTest(field=field):
-                with self.assertRaises(SettingsError) as raised:
+                with self.assertRaises(ConfigError) as raised:
                     self.service.update_settings(data)
                 self.assertEqual(raised.exception.field, field)
 

@@ -42,10 +42,6 @@ from .storage import RANGE_HOURS, LocalAirStore
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 ICON_PATH = STATIC_DIR / "localair.png"
 
-# Settings errors and config validation errors are the same thing: a message
-# plus the form field it belongs to.
-SettingsError = ConfigError
-
 
 def _number(
     data: dict[str, Any],
@@ -59,7 +55,7 @@ def _number(
     try:
         return kind(value)
     except (TypeError, ValueError):
-        raise SettingsError(
+        raise ConfigError(
             f"{label} must be a number.", field or key
         ) from None
 
@@ -80,7 +76,7 @@ def _periods(data: dict[str, Any], current: AppConfig) -> tuple[ClimatePeriod, .
     if not isinstance(submitted, list) or not all(
         isinstance(period, dict) for period in submitted
     ):
-        raise SettingsError("Periods must be a list.", "climate_periods")
+        raise ConfigError("Periods must be a list.", "climate_periods")
     default = ClimatePeriod()
     periods = []
     for index, raw in enumerate(submitted):
@@ -126,9 +122,9 @@ def _validated(config: AppConfig) -> AppConfig:
     config = config.validated()
     # A config file may leave these blank, but Settings must not.
     if not config.ip_address:
-        raise SettingsError("IP address is required.", "ip_address")
+        raise ConfigError("IP address is required.", "ip_address")
     if not config.device_id:
-        raise SettingsError("Device ID is required.", "device_id")
+        raise ConfigError("Device ID is required.", "device_id")
     return config
 
 
@@ -567,7 +563,7 @@ def get_service() -> LocalAirService:
     return service
 
 
-def _settings_error(exc: SettingsError) -> JSONResponse:
+def _settings_error(exc: ConfigError) -> JSONResponse:
     return JSONResponse(
         {"detail": str(exc), "field": exc.field}, status_code=400
     )
@@ -605,7 +601,7 @@ async def api_save_settings(request: Request) -> JSONResponse:
         raise HTTPException(status_code=400, detail="Expected a JSON object.")
     try:
         get_service().update_settings(data)
-    except SettingsError as exc:
+    except ConfigError as exc:
         return _settings_error(exc)
     return JSONResponse({"ok": True, "settings": get_service().settings()})
 
@@ -614,7 +610,7 @@ async def api_save_settings(request: Request) -> JSONResponse:
 def api_test_settings(data: dict[str, Any]) -> JSONResponse:
     try:
         return JSONResponse(get_service().test_connection(data))
-    except SettingsError as exc:
+    except ConfigError as exc:
         return _settings_error(exc)
 
 

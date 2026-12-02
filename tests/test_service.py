@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import tomllib
 import unittest
 from datetime import datetime
@@ -55,6 +56,26 @@ class Harness:
             self.sent.append(key) or CommandResult(True, "sent")
         )
         return service
+
+
+class StartupTests(unittest.TestCase):
+    def test_no_reading_waits_during_grace_period(self) -> None:
+        h = Harness(self)
+        service = h.service(power="on")
+        service._evaluate_climate()
+        self.assertEqual(h.sent, [])
+        self.assertEqual(service.climate.status, "Sensor unavailable")
+        self.assertEqual(service.climate.detail, "Waiting for the first reading.")
+        self.assertEqual(service.config.ac_state["power"], "on")
+
+    def test_no_reading_after_grace_period_sends_off(self) -> None:
+        h = Harness(self)
+        service = h.service(power="on")
+        service.started_at = (
+            time.monotonic() - service.config.sensor_timeout_seconds - 1
+        )
+        service._evaluate_climate()
+        self.assertEqual(h.sent, ["Power Off"])
 
 
 class TomlStringTests(unittest.TestCase):

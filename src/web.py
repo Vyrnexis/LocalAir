@@ -133,6 +133,7 @@ class LocalAirService:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        self.started_at = time.monotonic()
         self.config = load_config()
         self.store = LocalAirStore(
             database_path(), self.config.history_retention_days
@@ -455,6 +456,21 @@ class LocalAirService:
             reading = self.last_valid_reading
             power = config.ac_state.get("power", "off")
         decision = decide_climate(config, reading, power, now)
+        # Right after a start there is no reading yet. Wait for the first one
+        # rather than sending the fail-safe Off.
+        if (
+            reading is None
+            and decision.desired_power is not None
+            and time.monotonic() - self.started_at < config.sensor_timeout_seconds
+        ):
+            with self.lock:
+                self.climate = ClimateDecision(
+                    "Sensor unavailable",
+                    "Waiting for the first reading.",
+                    None,
+                    decision.period,
+                )
+            return
         active = decision.desired_power is not None
         with self.lock:
             self.climate = decision

@@ -10,19 +10,30 @@ from unittest.mock import patch
 
 from src.config import AppConfig
 from src.device import (
+    ConnectionStatus,
     DeviceMonitor,
     HEARTBEAT_SECONDS,
 )
 
+GOOD = {"dps": {"1": 215, "2": 48}}
+ERR_904 = {"Error": "Unexpected Payload from Device", "Err": "904"}
+
 
 class FakeDevice:
-    def __init__(self, frames=()) -> None:
+    def __init__(self, statuses=(), frames=()) -> None:
+        self.statuses = list(statuses)
         # Raw frames _receive() yields; when empty it behaves like a closed
         # connection.
         self.frames = list(frames)
         self.socket = None
+        self.raw_recv = []
+        self.status_calls = 0
         self.closed = 0
         self.heartbeats = 0
+
+    def status(self):
+        self.status_calls += 1
+        return self.statuses.pop(0)
 
     def close(self) -> None:
         self.closed += 1
@@ -44,6 +55,35 @@ class DeviceMonitorTests(unittest.TestCase):
     def setUp(self) -> None:
         self.readings = []
         self.monitor = DeviceMonitor(AppConfig(), self.readings.append)
+
+    def test_transient_904_is_retried_on_a_fresh_connection(self) -> None:
+        device = FakeDevice([ERR_904, GOOD])
+        with self.assertLogs("localair.device", "WARNING"):
+            ok = self.monitor._poll_sensor(device)
+
+        self.assertTrue(ok)
+        self.assertEqual(device.closed, 1)
+        self.assertEqual(len(self.readings), 1)
+        self.assertIs(
+            self.readings[0].connection_status, ConnectionStatus.CONNECTED
+        )
+        self.assertEqual(self.readings[0].temperature_c, 21.5)
+
+    def test_none_status_is_transient(self) -> None:
+        device = FakeDevice([None, GOOD])
+        with self.assertLogs("localair.device", "WARNING"):
+            self.assertTrue(self.monitor._poll_sensor(device))
+        self.assertEqual(len(self.readings), 1)
+
+    def test_two_failures_report_one_error_reading(self) -> None:
+        device = FakeDevice([ERR_904, ERR_904])
+        with self.assertLogs("localair.device", "WARNING"):
+            ok = self.monitor._poll_sensor(device)
+
+        self.assertFalse(ok)
+        self.assertEqual(len(self.readings), 1)
+        self.assertIs(self.readings[0].connection_status, ConnectionStatus.ERROR)
+        self.assertEqual(device.status_calls, 2)
 
     def test_heartbeat_is_sent_when_idle(self) -> None:
         ours, theirs = socket.socketpair()

@@ -7,6 +7,7 @@ from datetime import datetime
 from enum import StrEnum
 from functools import lru_cache
 import json
+import logging
 from pathlib import Path
 import queue
 import select
@@ -24,6 +25,10 @@ IR_COMMANDS = {
 }
 PIU14_CODES_PATH = Path(__file__).with_name("piu14_ir_codes.json")
 NOT_CONFIGURED = "Open Settings and enter the sensor's details."
+log = logging.getLogger("localair.device")
+
+# tinytuya errors that mean the connection (not the device) misbehaved.
+TRANSIENT_ERRORS = {"901", "904", "905"}
 SOCKET_TIMEOUT_SECONDS = 5
 HEARTBEAT_SECONDS = 10.0
 
@@ -394,6 +399,7 @@ class DeviceMonitor:
     def _reset_connection(self) -> None:
         self._opened_at = time.monotonic()
         self._last_sent: float | None = None
+        self._last_recv: float | None = None
 
     def _close_device(self, device) -> None:
         try:
@@ -502,7 +508,9 @@ class DeviceMonitor:
             return
         if readable:
             alive, _frame = self._read_one_frame(device)
-            if not alive:
+            if alive:
+                self._last_recv = time.monotonic()
+            else:
                 self._close_device(device)
             return
         last = (
@@ -532,9 +540,59 @@ class DeviceMonitor:
     def _is_error(data: Any) -> bool:
         return isinstance(data, dict) and ("Err" in data or "Error" in data)
 
-    def _poll_sensor(self, device) -> bool:
+    @staticmethod
+    def _is_transient(response: Any) -> bool:
+        if response is None:
+            return True
+        return (
+            isinstance(response, dict)
+            and str(response.get("Err")) in TRANSIENT_ERRORS
+        )
+
+    def _log_transient(self, device, response: Any, was_open: bool) -> None:
+        now = time.monotonic()
+
+        def since(stamp: float | None) -> str:
+            return "never" if stamp is None else f"{now - stamp:.1f}s"
+
+        frames = []
+        for frame in getattr(device, "raw_recv", None) or []:
+            try:
+                length = len(getattr(frame, "payload", b"") or b"")
+                frames.append(
+                    f"cmd={getattr(frame, 'cmd', None)} "
+                    f"retcode={getattr(frame, 'retcode', None)} "
+                    f"len={length}"
+                )
+            except Exception:
+                frames.append("unreadable")
+        err = response.get("Err") if isinstance(response, dict) else None
+        log.warning(
+            "Transient device error Err=%s connection_age=%.1fs "
+            "since_sent=%s since_recv=%s socket_open=%s frames=[%s]",
+            err if err is not None else "none",
+            now - self._opened_at,
+            since(self._last_sent),
+            since(self._last_recv),
+            was_open,
+            "; ".join(frames),
+        )
+
+    # Read status, retrying once on a fresh connection after a transient error.
+    def _status_with_retry(self, device) -> Any:
+        was_open = getattr(device, "socket", None) is not None
+        response = device.status()
+        if not self._is_transient(response):
+            self._last_sent = time.monotonic()
+            return response
+        self._log_transient(device, response, was_open)
+        self._close_device(device)
         response = device.status()
         self._last_sent = time.monotonic()
+        return response
+
+    def _poll_sensor(self, device) -> bool:
+        response = self._status_with_retry(device)
         reading = TuyaDevice._parse_status(
             response, datetime.now().astimezone()
         )

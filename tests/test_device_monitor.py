@@ -85,6 +85,25 @@ class DeviceMonitorTests(unittest.TestCase):
         self.assertIs(self.readings[0].connection_status, ConnectionStatus.ERROR)
         self.assertEqual(device.status_calls, 2)
 
+    def test_partial_dps_is_filled_from_cache(self) -> None:
+        device = FakeDevice([GOOD, {"dps": {"201": "echo"}}])
+        self.assertTrue(self.monitor._poll_sensor(device))
+        self.assertTrue(self.monitor._poll_sensor(device))
+
+        self.assertEqual(len(self.readings), 2)
+        self.assertEqual(self.readings[1].temperature_c, 21.5)
+        self.assertEqual(self.readings[1].humidity_percent, 48)
+
+    def test_partial_dps_without_cache_is_an_error(self) -> None:
+        device = FakeDevice([{"dps": {"1": 200}}])
+        self.assertFalse(self.monitor._poll_sensor(device))
+
+    def test_pushed_frame_while_idle_updates_cache(self) -> None:
+        self.monitor._absorb({"dps": {"1": 230, "2": 40}})
+        device = FakeDevice([{"dps": {"201": "echo"}}])
+        self.assertTrue(self.monitor._poll_sensor(device))
+        self.assertEqual(self.readings[0].temperature_c, 23.0)
+
     def test_heartbeat_is_sent_when_idle(self) -> None:
         ours, theirs = socket.socketpair()
         self.addCleanup(ours.close)
@@ -111,6 +130,21 @@ class DeviceMonitorTests(unittest.TestCase):
         self.monitor._idle(device)
 
         self.assertEqual(device.closed, 0)
+
+    def test_pushed_frame_updates_the_sensor_cache(self) -> None:
+        ours, theirs = socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        push = SimpleNamespace(payload=b"x", decoded={"dps": {"1": 230}})
+        device = FakeDevice(frames=[push])
+        device.socket = ours
+        theirs.send(b"x")
+        self.monitor._last_sent = time.monotonic()
+
+        self.monitor._idle(device)
+
+        self.assertEqual(device.closed, 0)
+        self.assertEqual(self.monitor._dps.get("1"), 230)
 
     def test_no_heartbeat_before_interval(self) -> None:
         ours, theirs = socket.socketpair()

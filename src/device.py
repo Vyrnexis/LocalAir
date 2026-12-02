@@ -31,6 +31,7 @@ log = logging.getLogger("localair.device")
 TRANSIENT_ERRORS = {"901", "904", "905"}
 SOCKET_TIMEOUT_SECONDS = 5
 HEARTBEAT_SECONDS = 10.0
+SENSOR_KEYS = ("1", "2")
 
 
 def clamp_temperature(value: int) -> int:
@@ -400,6 +401,7 @@ class DeviceMonitor:
         self._opened_at = time.monotonic()
         self._last_sent: float | None = None
         self._last_recv: float | None = None
+        self._dps: dict[str, Any] = {}
 
     def _close_device(self, device) -> None:
         try:
@@ -407,6 +409,24 @@ class DeviceMonitor:
         except Exception:
             pass
         self._reset_connection()
+
+    # Record a frame received outside a status call (async push or echo).
+    def _absorb(self, frame: Any) -> None:
+        if frame is None:
+            return
+        self._last_recv = time.monotonic()
+        self._remember_dps(frame)
+
+    def _remember_dps(self, data: Any) -> None:
+        if not isinstance(data, dict):
+            return
+        dps = data.get("dps")
+        if isinstance(dps, dict):
+            for key in SENSOR_KEYS:
+                if key in dps:
+                    self._dps[key] = dps[key]
+                elif int(key) in dps:
+                    self._dps[key] = dps[int(key)]
 
     def _run(self) -> None:
         while not self.stop_event.is_set():
@@ -507,9 +527,9 @@ class DeviceMonitor:
             self._close_device(device)
             return
         if readable:
-            alive, _frame = self._read_one_frame(device)
+            alive, frame = self._read_one_frame(device)
             if alive:
-                self._last_recv = time.monotonic()
+                self._absorb(frame)
             else:
                 self._close_device(device)
             return
@@ -591,8 +611,23 @@ class DeviceMonitor:
         self._last_sent = time.monotonic()
         return response
 
+    # Fill sensor keys a partial reply lacks from this connection's cache.
+    def _complete_status(self, response: Any) -> Any:
+        if not isinstance(response, dict) or self._is_error(response):
+            return response
+        dps = response.get("dps")
+        if not isinstance(dps, dict):
+            return response
+        self._last_recv = time.monotonic()
+        self._remember_dps(response)
+        merged = dict(dps)
+        for key in SENSOR_KEYS:
+            if key not in merged and int(key) not in merged and key in self._dps:
+                merged[key] = self._dps[key]
+        return {**response, "dps": merged}
+
     def _poll_sensor(self, device) -> bool:
-        response = self._status_with_retry(device)
+        response = self._complete_status(self._status_with_retry(device))
         reading = TuyaDevice._parse_status(
             response, datetime.now().astimezone()
         )

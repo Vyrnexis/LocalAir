@@ -11,8 +11,8 @@ import threading
 from .device import DeviceReading
 
 
-RANGE_HOURS = {"1h": 1, "24h": 24, "7d": 24 * 7, "30d": 24 * 30, "31d": 24 * 31}
-BUCKET_MINUTES = {"1h": 1, "24h": 5, "7d": 30, "30d": 120, "31d": 120}
+RANGE_HOURS = {"1h": 1, "24h": 24, "7d": 24 * 7, "30d": 24 * 30}
+BUCKET_MINUTES = {"1h": 1, "24h": 5, "7d": 30, "30d": 120}
 
 
 class LocalAirStore:

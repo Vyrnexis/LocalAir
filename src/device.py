@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from functools import lru_cache
 import json
 from pathlib import Path
 import queue
@@ -22,6 +23,10 @@ IR_COMMANDS = {
 }
 PIU14_CODES_PATH = Path(__file__).with_name("piu14_ir_codes.json")
 NOT_CONFIGURED = "Open Settings and enter the sensor's details."
+
+
+def clamp_temperature(value: int) -> int:
+    return min(30, max(16, value))
 
 
 class ConnectionStatus(StrEnum):
@@ -144,7 +149,7 @@ def update_ac_state(state: dict[str, str], command: str) -> dict[str, str]:
         else:
             change = 1 if command == "temp_up" else -1
             updated["temperature"] = str(
-                min(30, max(16, temperature + change))
+                clamp_temperature(temperature + change)
             )
             updated["power"] = "on"
     return updated
@@ -180,7 +185,7 @@ def local_ir_instruction(
             ) from None
         if command in {"temp_up", "temp_down"}:
             temperature += 1 if command == "temp_up" else -1
-            temperature = min(30, max(16, temperature))
+            temperature = clamp_temperature(temperature)
             message = f"Temperature set to {temperature}°C."
         elif command == "power":
             message = f"Power turned on at {temperature}°C."
@@ -192,10 +197,15 @@ def local_ir_instruction(
     return f"cold {temperature}°C auto", message
 
 
+@lru_cache(maxsize=1)
+def _bundled_ir_codes() -> dict[str, Any]:
+    return json.loads(PIU14_CODES_PATH.read_text(encoding="utf-8"))
+
+
 # Load one bundled PIU14 code without exposing the raw signal in errors.
 def load_local_ir_code(key_name: str) -> str:
     try:
-        codes = json.loads(PIU14_CODES_PATH.read_text(encoding="utf-8"))
+        codes = _bundled_ir_codes()
         code = codes[key_name]
         if not isinstance(code, str) or not code or len(code) % 2:
             raise ValueError
@@ -418,7 +428,7 @@ class DeviceMonitor:
         )
         device.set_socketPersistent(True)
         device.set_socketTimeout(0.25)
-        if not self._poll_sensor(device, config):
+        if not self._poll_sensor(device):
             self.stop_event.wait(3)
             return
         next_poll = time.monotonic() + config.poll_interval_seconds
@@ -446,7 +456,7 @@ class DeviceMonitor:
                 result_queue.put(result)
                 continue
             if time.monotonic() >= next_poll:
-                if not self._poll_sensor(device, config):
+                if not self._poll_sensor(device):
                     return
                 next_poll = time.monotonic() + config.poll_interval_seconds
             else:
@@ -454,7 +464,7 @@ class DeviceMonitor:
                 # the short socket timeout paces this loop.
                 device._send_receive(None)
 
-    def _poll_sensor(self, device, config: AppConfig) -> bool:
+    def _poll_sensor(self, device) -> bool:
         response = device.status()
         reading = TuyaDevice._parse_status(
             response, datetime.now().astimezone()

@@ -131,6 +131,20 @@ class SettingsRaceTests(unittest.TestCase):
         service._evaluate_climate()
         self.assertEqual(h.sent, before)
 
+    def test_update_settings_keeps_newer_ac_state(self) -> None:
+        h = Harness(self)
+        service = h.service()
+        stale = dict(service.config.ac_state)
+        service._save_state({"power": "on", "temperature": "18"}, "test")
+        self.assertNotEqual(stale, service.config.ac_state)
+        service.update_settings({"history_retention_days": 12})
+        self.assertEqual(
+            service.config.ac_state, {"power": "on", "temperature": "18"}
+        )
+        self.assertEqual(
+            load_config().ac_state, {"power": "on", "temperature": "18"}
+        )
+
 
 class TomlStringTests(unittest.TestCase):
     def test_control_characters_round_trip(self) -> None:

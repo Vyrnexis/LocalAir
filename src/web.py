@@ -133,6 +133,10 @@ class LocalAirService:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        # Held across every read-current, build, save, assign sequence so
+        # concurrent config changes never overwrite each other or reach disk
+        # out of order. Always taken before self.lock.
+        self.config_lock = threading.RLock()
         self.started_at = time.monotonic()
         self.config = load_config()
         self.store = LocalAirStore(
@@ -259,21 +263,21 @@ class LocalAirService:
     def sync_power(self, power: str) -> dict[str, str]:
         if power not in {"on", "off"}:
             raise ValueError("Power state must be on or off.")
-        with self.lock:
+        with self.config_lock:
             new_state = dict(self.config.ac_state)
             new_state["power"] = power
-        self._save_state(new_state, "sync")
+            self._save_state(new_state, "sync")
         return {"power": power}
 
     # Persist climate automation state and evaluate it immediately.
     def set_climate_enabled(self, enabled: bool) -> dict[str, bool]:
-        with self.lock:
+        with self.config_lock:
             config = replace(self.config, climate_enabled=enabled).validated()
-        save_config(config)
-        with self.lock:
-            self.config = config
-            # Enabling should confirm the AC state again.
-            self.last_climate_attempt = None
+            save_config(config)
+            with self.lock:
+                self.config = config
+                # Enabling should confirm the AC state again.
+                self.last_climate_attempt = None
         self.climate_event.set()
         return {"enabled": enabled}
 
@@ -355,6 +359,15 @@ class LocalAirService:
         }
 
     def update_settings(self, data: dict[str, Any]) -> None:
+        with self.config_lock:
+            changed = self._update_settings(data)
+        if changed:
+            self.monitor.refresh()
+        self.climate_event.set()
+
+    # Returns whether the device connection settings changed.
+    def _update_settings(self, data: dict[str, Any]) -> bool:
+        # Built from the config as it is now, so the AC state is never stale.
         previous = self.config
         current = self._sensor_config(data)
         config = _validated(
@@ -406,8 +419,7 @@ class LocalAirService:
         )
         if changed:
             self.monitor.update_config(config)
-            self.monitor.refresh()
-        self.climate_event.set()
+        return changed
 
     def _on_reading(self, reading: DeviceReading) -> None:
         with self.lock:
@@ -423,9 +435,8 @@ class LocalAirService:
         event: str | None = None,
         climate_temperature: int | None = None,
     ) -> None:
-        with self.lock:
-            config = self.config
-            state = update_ac_state(config.ac_state, command)
+        with self.config_lock:
+            state = update_ac_state(self.config.ac_state, command)
             if command == "climate_on" and climate_temperature is not None:
                 state["temperature"] = str(climate_temperature)
             event_command = command
@@ -435,8 +446,8 @@ class LocalAirService:
                 temperature = state.get("temperature", "unknown")
                 event_command = f"temperature_{temperature}"
             event_command = event or event_command
-        self.store.add_ir_event(source, event_command)
-        self._save_state(state, f"ir:{command}")
+            self.store.add_ir_event(source, event_command)
+            self._save_state(state, f"ir:{command}")
 
     def _on_result(self, result: CommandResult) -> None:
         with self.lock:
@@ -553,12 +564,13 @@ class LocalAirService:
             )
 
     def _save_state(self, state: dict[str, str], source: str) -> None:
-        with self.lock:
+        with self.config_lock:
             old_state = dict(self.config.ac_state)
-            self.config = replace(self.config, ac_state=state)
-            config = self.config
-        save_config(config)
-        self.store.add_state_events(source, old_state, state)
+            config = replace(self.config, ac_state=state)
+            save_config(config)
+            with self.lock:
+                self.config = config
+            self.store.add_state_events(source, old_state, state)
 
 
 service: LocalAirService | None = None

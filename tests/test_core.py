@@ -252,11 +252,14 @@ class DeviceTests(unittest.TestCase):
     # Convert and send a learned frame locally without exposing its value.
     def test_local_ir_transmission(self) -> None:
         device = Mock()
+        device.socket = None
+        device.set_value.return_value = None
         with patch("src.device.time.sleep") as sleep:
             DeviceMonitor._send_local_ir(device, "cold 16°C auto")
 
-        device.send_button.assert_called_once()
-        self.assertTrue(device.send_button.call_args.args[0])
+        device.set_value.assert_called_once()
+        self.assertEqual(device.set_value.call_args.args[0], "201")
+        self.assertTrue(device.set_value.call_args.args[1])
         sleep.assert_called_once_with(0.5)
 
     # Keep repeated temperature presses inside the PIU14's supported range.

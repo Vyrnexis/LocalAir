@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import socket
 import time
 import unittest
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 from src.config import AppConfig
 from src.device import (
+    CommandResult,
     ConnectionStatus,
     DeviceMonitor,
     HEARTBEAT_SECONDS,
@@ -20,16 +22,18 @@ ERR_904 = {"Error": "Unexpected Payload from Device", "Err": "904"}
 
 
 class FakeDevice:
-    def __init__(self, statuses=(), frames=()) -> None:
+    def __init__(self, statuses=(), set_value_result=None, frames=()) -> None:
         self.statuses = list(statuses)
         # Raw frames _receive() yields; when empty it behaves like a closed
         # connection.
         self.frames = list(frames)
+        self.set_value_result = set_value_result
         self.socket = None
         self.raw_recv = []
         self.status_calls = 0
         self.closed = 0
         self.heartbeats = 0
+        self.set_value_calls = []
 
     def status(self):
         self.status_calls += 1
@@ -49,6 +53,10 @@ class FakeDevice:
 
     def _process_message(self, message):
         return message.decoded
+
+    def set_value(self, index, value, nowait=False):
+        self.set_value_calls.append((index, nowait))
+        return self.set_value_result
 
 
 class DeviceMonitorTests(unittest.TestCase):
@@ -103,6 +111,48 @@ class DeviceMonitorTests(unittest.TestCase):
         device = FakeDevice([{"dps": {"201": "echo"}}])
         self.assertTrue(self.monitor._poll_sensor(device))
         self.assertEqual(self.readings[0].temperature_c, 23.0)
+
+    def test_ir_error_dict_fails_the_command(self) -> None:
+        error = {"Error": "Network Error: Unable to Connect", "Err": "901"}
+        device = FakeDevice(set_value_result=error)
+        replies: queue.Queue = queue.Queue()
+        self.monitor.actions.put(
+            ("send", "Power Off", replies)
+        )
+        self.monitor.actions.put(("stop", None, None))
+        device.status = lambda: GOOD
+        self._run_loop(device)
+
+        result = replies.get_nowait()
+        self.assertIsInstance(result, CommandResult)
+        self.assertFalse(result.ok)
+        # One retry on a fresh connection, then give up.
+        self.assertEqual(len(device.set_value_calls), 2)
+        self.assertGreaterEqual(device.closed, 1)
+
+    def test_ir_success_is_reported(self) -> None:
+        device = FakeDevice()
+        device.status = lambda: GOOD
+        replies: queue.Queue = queue.Queue()
+        self.monitor.actions.put(
+            ("send", "Power Off", replies)
+        )
+        self.monitor.actions.put(("stop", None, None))
+        self._run_loop(device)
+
+        self.assertTrue(replies.get_nowait().ok)
+        self.assertEqual(device.set_value_calls, [("201", True)])
+
+    def test_half_closed_socket_is_reopened_before_ir_send(self) -> None:
+        ours, theirs = socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        device = FakeDevice()
+        device.socket = ours
+        theirs.send(b"x")  # readable, but _receive() finds the peer closed
+        with patch("src.device.time.sleep"):
+            self.monitor._send_local_ir(device, "Power Off")
+        self.assertEqual(device.closed, 1)
 
     def test_heartbeat_is_sent_when_idle(self) -> None:
         ours, theirs = socket.socketpair()
@@ -165,6 +215,29 @@ class DeviceMonitorTests(unittest.TestCase):
             self.monitor._idle(device)
         wait.assert_called_once_with(0.25)
         self.assertEqual(device.heartbeats, 0)
+
+    # Drive _connected_loop with the real device class, its I/O replaced by
+    # the fake so IR encoding still runs for real.
+    def _run_loop(self, device) -> None:
+        from tinytuya.Contrib.IRRemoteControlDevice import (
+            IRRemoteControlDevice as Real,
+        )
+
+        self.monitor.config = AppConfig(
+            device_id="id", ip_address="192.0.2.1", local_key="k" * 16
+        )
+        patches = [
+            patch.object(Real, name, lambda _self, *a, _n=name, **k: getattr(device, _n)(*a, **k))
+            for name in (
+                "status", "close", "heartbeat", "_receive",
+                "_process_message", "set_value",
+            )
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        with patch("src.device.time.sleep"):
+            self.monitor._connected_loop()
 
 
 if __name__ == "__main__":

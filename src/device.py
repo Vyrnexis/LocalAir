@@ -355,6 +355,10 @@ class TuyaDevice:
         return f"Device error: {text}"
 
 
+class IRSendError(RuntimeError):
+    """The device rejected or could not receive an IR frame."""
+
+
 class DeviceMonitor:
     """Own the Tuya connection and serialize sensor polling and IR sends."""
 
@@ -496,8 +500,7 @@ class DeviceMonitor:
                 next_poll = min(next_poll, time.monotonic() + 0.2)
             if action == "send" and command and result_queue:
                 try:
-                    self._send_local_ir(device, command)
-                    self._last_sent = time.monotonic()
+                    self._send_ir_verified(device, command)
                     result = CommandResult(True, "Local IR command sent.")
                 except Exception as exc:
                     result = CommandResult(
@@ -634,9 +637,25 @@ class DeviceMonitor:
         self.on_reading(reading)
         return reading.ok
 
-    # Convert and transmit one bundled complete-state PIU14 frame.
+    # Send one IR frame, retrying once on a fresh connection.
+    def _send_ir_verified(self, device, key_name: str) -> None:
+        try:
+            self._send_local_ir(device, key_name, self._absorb)
+        except ValueError:
+            raise
+        except Exception as exc:
+            log.warning(
+                "IR send failed (%s); retrying on a fresh connection.",
+                type(exc).__name__,
+            )
+            self._close_device(device)
+            self._send_local_ir(device, key_name, self._absorb)
+        self._last_sent = time.monotonic()
+
+    # Convert and transmit one bundled complete-state PIU14 frame, raising if
+    # the device reports an error.
     @staticmethod
-    def _send_local_ir(device, key_name: str) -> None:
+    def _send_local_ir(device, key_name: str, on_frame=None) -> None:
         from tinytuya.Contrib.IRRemoteControlDevice import (
             IRRemoteControlDevice,
         )
@@ -645,5 +664,27 @@ class DeviceMonitor:
         signal = IRRemoteControlDevice.pulses_to_base64(
             IRRemoteControlDevice.hex_to_pulses(code)
         )
-        device.send_button(signal)
+        command = {
+            IRRemoteControlDevice.NSDP_CONTROL: "send_ir",
+            IRRemoteControlDevice.NSDP_TYPE: 0,
+            IRRemoteControlDevice.NSDP_HEAD: "",
+            IRRemoteControlDevice.NSDP_KEY1: "1" + signal,
+        }
+
+        # Detect a connection the device has half-closed before sending.
+        sock = device.socket
+        if sock is not None and select.select([sock], [], [], 0)[0]:
+            alive, frame = DeviceMonitor._read_one_frame(device)
+            if on_frame is not None:
+                on_frame(frame)
+            if not alive:
+                device.close()
+
+        result = device.set_value(
+            IRRemoteControlDevice.DP_SEND_IR,
+            json.dumps(command),
+            nowait=True,
+        )
+        if isinstance(result, dict) and "Err" in result:
+            raise IRSendError(f"Device error {result.get('Err')}")
         time.sleep(0.5)

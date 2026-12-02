@@ -257,6 +257,12 @@ class TuyaDevice:
     def _parse_status(
         data: Any, timestamp: datetime
     ) -> DeviceReading:
+        if data is None:
+            return TuyaDevice._failed_reading(
+                timestamp,
+                ConnectionStatus.ERROR,
+                "Device sent an empty response.",
+            )
         if not isinstance(data, dict):
             return TuyaDevice._failed_reading(
                 timestamp,

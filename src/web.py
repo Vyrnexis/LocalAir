@@ -150,9 +150,11 @@ class LocalAirService:
         self.climate = ClimateDecision(
             "Disabled", "Automation is off.", None
         )
-        self.last_climate_attempt: tuple[str, float] | None = None
+        # (command, time, AC temperature) of the last climate send.
+        self.last_climate_attempt: tuple[str, float, int | None] | None = None
         self.climate_active = False
-        self.climate_period: int | None = None
+        # AC temperature the climate automation last commanded.
+        self.climate_setpoint: int | None = None
         self.climate_shutdown_pending = False
         self.climate_event = threading.Event()
         self.stopping = False
@@ -270,8 +272,8 @@ class LocalAirService:
         save_config(config)
         with self.lock:
             self.config = config
+            # Enabling should confirm the AC state again.
             self.last_climate_attempt = None
-        self.monitor.update_config(config)
         self.climate_event.set()
         return {"enabled": enabled}
 
@@ -353,6 +355,7 @@ class LocalAirService:
         }
 
     def update_settings(self, data: dict[str, Any]) -> None:
+        previous = self.config
         current = self._sensor_config(data)
         config = _validated(
             replace(
@@ -392,9 +395,18 @@ class LocalAirService:
         with self.lock:
             self.config = config
             self.store.retention_days = config.history_retention_days
-            self.last_climate_attempt = None
-        self.monitor.update_config(config)
-        self.monitor.refresh()
+        # Updating the monitor forces a device reconnect.
+        connection = (
+            "ip_address", "device_id", "local_key", "protocol_version",
+            "poll_interval_seconds",
+        )
+        changed = any(
+            getattr(previous, name) != getattr(config, name)
+            for name in connection
+        )
+        if changed:
+            self.monitor.update_config(config)
+            self.monitor.refresh()
         self.climate_event.set()
 
     def _on_reading(self, reading: DeviceReading) -> None:
@@ -447,8 +459,8 @@ class LocalAirService:
 
     # Apply only state transitions and retry failed local commands after one minute.
     # When a period ends, send one Off and then leave the AC to manual control.
-    # When one period hands straight over to the next while the AC is cooling,
-    # resend On if the new period's AC temperature differs.
+    # When the AC is cooling and the active period's AC temperature differs from
+    # the one last commanded (a handover, or an edited period), resend On.
     def _evaluate_climate(self) -> None:
         now = datetime.now().astimezone()
         with self.lock:
@@ -474,19 +486,6 @@ class LocalAirService:
         active = decision.desired_power is not None
         with self.lock:
             self.climate = decision
-            if (
-                self.climate_period is not None
-                and decision.period is not None
-                and decision.period != self.climate_period
-                and power == "on"
-                and decision.desired_power == "on"
-                and config.ac_state.get("temperature")
-                != str(
-                    config.climate_periods[decision.period].aircon_temperature
-                )
-            ):
-                self.last_climate_attempt = None
-            self.climate_period = decision.period
             if self.climate_active and not active and config.climate_enabled:
                 self.climate_shutdown_pending = True
                 self.last_climate_attempt = None
@@ -495,6 +494,7 @@ class LocalAirService:
             self.climate_active = active
             shutdown = self.climate_shutdown_pending
             last_attempt = self.last_climate_attempt
+            setpoint = self.climate_setpoint
         desired_power = "off" if shutdown else decision.desired_power
         if desired_power is None:
             return
@@ -507,13 +507,28 @@ class LocalAirService:
 
         command = f"climate_{desired_power}"
         first_confirmation = last_attempt is None
-        if power == desired_power and not first_confirmation and not shutdown:
+        stale_setpoint = (
+            desired_power == "on"
+            and power == "on"
+            and setpoint is not None
+            and setpoint != aircon_temperature
+        )
+        if (
+            power == desired_power
+            and not first_confirmation
+            and not shutdown
+            and not stale_setpoint
+        ):
             return
         if last_attempt and last_attempt[0] == command:
-            if time.monotonic() - last_attempt[1] < 60:
+            # A new AC temperature is a change, not a retry.
+            if (
+                last_attempt[2] == aircon_temperature
+                and time.monotonic() - last_attempt[1] < 60
+            ):
                 return
         with self.lock:
-            self.last_climate_attempt = (command, time.monotonic())
+            self.last_climate_attempt = (command, time.monotonic(), aircon_temperature)
         key_name, message = local_ir_instruction(
             command,
             config.ac_state,
@@ -524,9 +539,12 @@ class LocalAirService:
             result = CommandResult(True, message)
         self._on_result(result)
         if result.ok:
-            if shutdown:
-                with self.lock:
+            with self.lock:
+                if shutdown:
                     self.climate_shutdown_pending = False
+                self.climate_setpoint = (
+                    aircon_temperature if desired_power == "on" else None
+                )
             self._on_ir(
                 command,
                 "climate",

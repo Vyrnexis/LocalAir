@@ -14,7 +14,7 @@ from src.config import (
     load_config,
     save_config,
 )
-from src.device import CommandResult
+from src.device import CommandResult, ConnectionStatus, DeviceReading
 from src.web import LocalAirService
 
 
@@ -57,6 +57,11 @@ class Harness:
         )
         return service
 
+    def reading(self, service, temperature):
+        service.last_valid_reading = DeviceReading(
+            temperature, 40, self.clock[0], ConnectionStatus.CONNECTED
+        )
+
 
 class StartupTests(unittest.TestCase):
     def test_no_reading_waits_during_grace_period(self) -> None:
@@ -76,6 +81,55 @@ class StartupTests(unittest.TestCase):
         )
         service._evaluate_climate()
         self.assertEqual(h.sent, ["Power Off"])
+
+
+class SettingsRaceTests(unittest.TestCase):
+    def test_settings_save_mid_period_sends_nothing(self) -> None:
+        h = Harness(self)
+        service = h.service()
+        h.reading(service, 25.0)
+        service._evaluate_climate()
+        self.assertEqual(len(h.sent), 1)
+        service.update_settings({"history_retention_days": 45})
+        service._evaluate_climate()
+        self.assertEqual(len(h.sent), 1)
+        self.assertEqual(service.config.history_retention_days, 45)
+        service.monitor.update_config.assert_not_called()
+
+    def test_connection_change_updates_monitor(self) -> None:
+        h = Harness(self)
+        service = h.service()
+        service.update_settings({"ip_address": "192.0.2.99"})
+        service.monitor.update_config.assert_called_once()
+
+    def test_editing_active_period_temperature_resends_on(self) -> None:
+        h = Harness(self)
+        service = h.service()
+        h.reading(service, 25.0)
+        service._evaluate_climate()
+        self.assertEqual(h.sent, ["cold 16°C auto"])
+        service.update_settings(
+            {
+                "climate_periods": [
+                    {"start": "10:00", "end": "16:00", "aircon_temperature": 20}
+                ]
+            }
+        )
+        service._evaluate_climate()
+        self.assertEqual(h.sent, ["cold 16°C auto", "cold 20°C auto"])
+        self.assertEqual(service.config.ac_state["temperature"], "20")
+        service._evaluate_climate()
+        self.assertEqual(len(h.sent), 2)
+
+    def test_manual_temperature_change_is_not_overridden(self) -> None:
+        h = Harness(self)
+        service = h.service()
+        h.reading(service, 25.0)
+        service._evaluate_climate()
+        service.send_ir("temp_up")
+        before = list(h.sent)
+        service._evaluate_climate()
+        self.assertEqual(h.sent, before)
 
 
 class TomlStringTests(unittest.TestCase):

@@ -25,6 +25,7 @@ IR_COMMANDS = {
 PIU14_CODES_PATH = Path(__file__).with_name("piu14_ir_codes.json")
 NOT_CONFIGURED = "Open Settings and enter the sensor's details."
 SOCKET_TIMEOUT_SECONDS = 5
+HEARTBEAT_SECONDS = 10.0
 
 
 def clamp_temperature(value: int) -> int:
@@ -363,6 +364,7 @@ class DeviceMonitor:
             name="localair-device",
             daemon=True,
         )
+        self._reset_connection()
 
     def start(self) -> None:
         self.thread.start()
@@ -388,11 +390,17 @@ class DeviceMonitor:
         except queue.Empty:
             return CommandResult(False, "Local IR device did not respond.")
 
+    # Forget everything tied to the previous TCP connection.
+    def _reset_connection(self) -> None:
+        self._opened_at = time.monotonic()
+        self._last_sent: float | None = None
+
     def _close_device(self, device) -> None:
         try:
             device.close()
         except Exception:
             pass
+        self._reset_connection()
 
     def _run(self) -> None:
         while not self.stop_event.is_set():
@@ -444,6 +452,7 @@ class DeviceMonitor:
         device.set_socketTimeout(SOCKET_TIMEOUT_SECONDS)
         device.set_socketRetryLimit(2)
         device.set_socketRetryDelay(1)
+        self._reset_connection()
         if not self._poll_sensor(device):
             self.stop_event.wait(3)
             return
@@ -462,6 +471,7 @@ class DeviceMonitor:
             if action == "send" and command and result_queue:
                 try:
                     self._send_local_ir(device, command)
+                    self._last_sent = time.monotonic()
                     result = CommandResult(True, "Local IR command sent.")
                 except Exception as exc:
                     result = CommandResult(
@@ -478,7 +488,7 @@ class DeviceMonitor:
             else:
                 self._idle(device)
 
-    # Wait briefly for pushed frames.
+    # Wait briefly for pushed frames and keep the connection alive.
     def _idle(self, device) -> None:
         sock = device.socket
         if sock is None:
@@ -494,6 +504,13 @@ class DeviceMonitor:
             alive, _frame = self._read_one_frame(device)
             if not alive:
                 self._close_device(device)
+            return
+        last = (
+            self._last_sent if self._last_sent is not None else self._opened_at
+        )
+        if time.monotonic() - last >= HEARTBEAT_SECONDS:
+            device.heartbeat(nowait=True)
+            self._last_sent = time.monotonic()
 
     # Read exactly one pending frame. device.receive() is not used here:
     # on an empty-payload ack (e.g. a heartbeat reply) it waits a full
@@ -517,6 +534,7 @@ class DeviceMonitor:
 
     def _poll_sensor(self, device) -> bool:
         response = device.status()
+        self._last_sent = time.monotonic()
         reading = TuyaDevice._parse_status(
             response, datetime.now().astimezone()
         )

@@ -13,6 +13,8 @@ const state = {
   filter: "all",
   showAllEvents: false,
   busy: false,
+  // A failure from a dashboard action, shown briefly over last_result.
+  notice: null,
 };
 
 function readSetting(key, fallback) {
@@ -199,8 +201,13 @@ function renderAirConditioner() {
     $("tempDown").disabled = !commands.temp_down;
     $("tempUp").disabled = !commands.temp_up;
     const feedback = $("feedback");
-    feedback.textContent = result ? result.message : commands.power ? "" : "Enter the device local key in Settings to control the AC.";
-    feedback.className = `feedback ${result ? (result.ok ? "ok" : "bad") : ""}`;
+    if (state.notice && Date.now() < state.notice.until) {
+      feedback.textContent = state.notice.message;
+      feedback.className = "feedback bad";
+    } else {
+      feedback.textContent = result ? result.message : commands.power ? "" : "Enter the device local key in Settings to control the AC.";
+      feedback.className = `feedback ${result ? (result.ok ? "ok" : "bad") : ""}`;
+    }
   }
 }
 
@@ -719,8 +726,17 @@ async function sendIR(command) {
   loadHistory();
 }
 
+function showFailure(message) {
+  state.notice = {message, until: Date.now() + 8000};
+}
+
 async function syncPower(power) {
-  await post(`/api/sync/power/${power}`);
+  try {
+    const {ok, body} = await post(`/api/sync/power/${power}`);
+    if (!ok) showFailure(body.detail || "The AC state could not be updated.");
+  } catch (_error) {
+    showFailure("LocalAIR could not be reached.");
+  }
   await refreshStatus();
   loadHistory();
 }
@@ -729,9 +745,15 @@ async function toggleClimate() {
   const toggle = $("climateToggle");
   const enabled = state.status?.climate.enabled;
   toggle.disabled = true;
-  await post(`/api/climate/${enabled ? "off" : "on"}`);
+  try {
+    const {ok, body} = await post(`/api/climate/${enabled ? "off" : "on"}`);
+    if (!ok) showFailure(body.detail || "Automatic cooling could not be changed.");
+  } catch (_error) {
+    showFailure("LocalAIR could not be reached.");
+  } finally {
+    toggle.disabled = false;
+  }
   await refreshStatus();
-  toggle.disabled = false;
 }
 
 // ---------------------------------------------------------------- wiring

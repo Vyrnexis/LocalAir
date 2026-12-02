@@ -595,10 +595,7 @@ def api_settings() -> JSONResponse:
 
 
 @app.post("/api/settings")
-async def api_save_settings(request: Request) -> JSONResponse:
-    data = await request.json()
-    if not isinstance(data, dict):
-        raise HTTPException(status_code=400, detail="Expected a JSON object.")
+def api_save_settings(data: dict[str, Any]) -> JSONResponse:
     try:
         get_service().update_settings(data)
     except ConfigError as exc:

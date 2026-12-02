@@ -9,6 +9,7 @@ from functools import lru_cache
 import json
 from pathlib import Path
 import queue
+import select
 import threading
 import time
 from typing import Any
@@ -23,6 +24,7 @@ IR_COMMANDS = {
 }
 PIU14_CODES_PATH = Path(__file__).with_name("piu14_ir_codes.json")
 NOT_CONFIGURED = "Open Settings and enter the sensor's details."
+SOCKET_TIMEOUT_SECONDS = 5
 
 
 def clamp_temperature(value: int) -> int:
@@ -386,6 +388,12 @@ class DeviceMonitor:
         except queue.Empty:
             return CommandResult(False, "Local IR device did not respond.")
 
+    def _close_device(self, device) -> None:
+        try:
+            device.close()
+        except Exception:
+            pass
+
     def _run(self) -> None:
         while not self.stop_event.is_set():
             try:
@@ -433,7 +441,9 @@ class DeviceMonitor:
             control_type=1,
         )
         device.set_socketPersistent(True)
-        device.set_socketTimeout(0.25)
+        device.set_socketTimeout(SOCKET_TIMEOUT_SECONDS)
+        device.set_socketRetryLimit(2)
+        device.set_socketRetryDelay(1)
         if not self._poll_sensor(device):
             self.stop_event.wait(3)
             return
@@ -466,9 +476,44 @@ class DeviceMonitor:
                     return
                 next_poll = time.monotonic() + config.poll_interval_seconds
             else:
-                # Drain anything the device pushes so replies stay in order;
-                # the short socket timeout paces this loop.
-                device._send_receive(None)
+                self._idle(device)
+
+    # Wait briefly for pushed frames.
+    def _idle(self, device) -> None:
+        sock = device.socket
+        if sock is None:
+            # Never reconnect from the idle loop; the next poll does that.
+            self.stop_event.wait(0.25)
+            return
+        try:
+            readable = select.select([sock], [], [], 0.25)[0]
+        except (OSError, ValueError):
+            self._close_device(device)
+            return
+        if readable:
+            alive, _frame = self._read_one_frame(device)
+            if not alive:
+                self._close_device(device)
+
+    # Read exactly one pending frame. device.receive() is not used here:
+    # on an empty-payload ack (e.g. a heartbeat reply) it waits a full
+    # socket timeout for another frame and then returns None.
+    # Returns (connection still usable, decoded frame or None).
+    @staticmethod
+    def _read_one_frame(device) -> tuple[bool, Any]:
+        try:
+            message = device._receive()
+        except Exception:
+            # Peer closed the connection, reset it, or stalled mid-frame.
+            return False, None
+        if not message or not message.payload:
+            return True, None
+        frame = device._process_message(message)
+        return not DeviceMonitor._is_error(frame), frame
+
+    @staticmethod
+    def _is_error(data: Any) -> bool:
+        return isinstance(data, dict) and ("Err" in data or "Error" in data)
 
     def _poll_sensor(self, device) -> bool:
         response = device.status()

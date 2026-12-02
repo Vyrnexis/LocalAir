@@ -57,6 +57,9 @@ class LocalAirStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_sensor_readings_timestamp
                   ON sensor_readings(timestamp);
+                CREATE INDEX IF NOT EXISTS idx_sensor_readings_errors
+                  ON sensor_readings(timestamp)
+                  WHERE status != 'Connected' OR error_message IS NOT NULL;
 
                 -- nec_hex and known are unused; kept for existing databases.
                 CREATE TABLE IF NOT EXISTS ir_events (
@@ -165,8 +168,7 @@ class LocalAirStore:
                 """
                 SELECT timestamp, status, error_message
                 FROM sensor_readings
-                WHERE status != 'Connected'
-                   OR error_message IS NOT NULL
+                WHERE status != 'Connected' OR error_message IS NOT NULL
                 ORDER BY timestamp DESC
                 LIMIT ?
                 """,

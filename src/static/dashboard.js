@@ -166,9 +166,10 @@ function renderVerdict(temperature) {
   const power = ac.power === "on" ? "on" : "off";
   let title = "Waiting for a sensor reading";
   if (temperature != null) {
-    title = temperature > period.turn_on_at
+    // Same thresholds the automation uses: at turn_on_at it starts cooling.
+    title = temperature >= period.turn_on_at
       ? "Above your comfort band"
-      : temperature < period.turn_off_at
+      : temperature <= period.turn_off_at
         ? "Below your comfort band"
         : "Inside your comfort band";
   }

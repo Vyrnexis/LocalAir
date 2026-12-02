@@ -31,6 +31,7 @@ log = logging.getLogger("localair.device")
 TRANSIENT_ERRORS = {"901", "904", "905"}
 SOCKET_TIMEOUT_SECONDS = 5
 HEARTBEAT_SECONDS = 10.0
+IR_SEND_TIMEOUT_SECONDS = 10.0
 SENSOR_KEYS = ("1", "2")
 
 
@@ -359,15 +360,18 @@ class IRSendError(RuntimeError):
     """The device rejected or could not receive an IR frame."""
 
 
+def _split_action(item: tuple) -> tuple:
+    """Return (action, command, result_queue, deadline) for a queued item."""
+    return (*item, None, None, None, None)[:4]
+
+
 class DeviceMonitor:
     """Own the Tuya connection and serialize sensor polling and IR sends."""
 
     def __init__(self, config: AppConfig, on_reading) -> None:
         self.config = config
         self.on_reading = on_reading
-        self.actions: queue.Queue[
-            tuple[str, str | None, queue.Queue[CommandResult] | None]
-        ] = queue.Queue()
+        self.actions: queue.Queue[tuple] = queue.Queue()
         self.stop_event = threading.Event()
         self.thread = threading.Thread(
             target=self._run,
@@ -381,22 +385,23 @@ class DeviceMonitor:
 
     def stop(self) -> None:
         self.stop_event.set()
-        self.actions.put(("stop", None, None))
+        self.actions.put(("stop", None, None, None))
         self.thread.join(timeout=3)
 
     def update_config(self, config: AppConfig) -> None:
         self.config = config
-        self.actions.put(("reconnect", None, None))
+        self.actions.put(("reconnect", None, None, None))
 
     def refresh(self) -> None:
-        self.actions.put(("refresh", None, None))
+        self.actions.put(("refresh", None, None, None))
 
     # Queue a learned IR frame on the monitor-owned device connection.
     def send_ir(self, key_name: str) -> CommandResult:
         result_queue: queue.Queue[CommandResult] = queue.Queue(maxsize=1)
-        self.actions.put(("send", key_name, result_queue))
+        deadline = time.monotonic() + IR_SEND_TIMEOUT_SECONDS
+        self.actions.put(("send", key_name, result_queue, deadline))
         try:
-            return result_queue.get(timeout=10)
+            return result_queue.get(timeout=IR_SEND_TIMEOUT_SECONDS)
         except queue.Empty:
             return CommandResult(False, "Local IR device did not respond.")
 
@@ -456,7 +461,9 @@ class DeviceMonitor:
             )
         )
         while not self.stop_event.is_set():
-            action, _command, result_queue = self.actions.get()
+            action, _command, result_queue, _deadline = _split_action(
+                self.actions.get()
+            )
             if action in {"stop", "reconnect"}:
                 return
             if result_queue:
@@ -490,15 +497,24 @@ class DeviceMonitor:
 
         while not self.stop_event.is_set():
             try:
-                action, command, result_queue = self.actions.get_nowait()
+                item = self.actions.get_nowait()
             except queue.Empty:
-                action, command, result_queue = "", None, None
+                item = ()
+            action, command, result_queue, deadline = _split_action(item)
 
             if action in {"stop", "reconnect"}:
                 return
             if action == "refresh":
                 next_poll = min(next_poll, time.monotonic() + 0.2)
             if action == "send" and command and result_queue:
+                if deadline is not None and time.monotonic() > deadline:
+                    # The caller already gave up; transmitting now would
+                    # surprise the user with a late command.
+                    log.warning("Skipped an expired queued IR command.")
+                    result_queue.put(
+                        CommandResult(False, "Local IR command timed out.")
+                    )
+                    continue
                 try:
                     self._send_ir_verified(device, command)
                     result = CommandResult(True, "Local IR command sent.")

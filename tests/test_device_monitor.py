@@ -117,9 +117,9 @@ class DeviceMonitorTests(unittest.TestCase):
         device = FakeDevice(set_value_result=error)
         replies: queue.Queue = queue.Queue()
         self.monitor.actions.put(
-            ("send", "Power Off", replies)
+            ("send", "Power Off", replies, time.monotonic() + 10)
         )
-        self.monitor.actions.put(("stop", None, None))
+        self.monitor.actions.put(("stop", None, None, None))
         device.status = lambda: GOOD
         self._run_loop(device)
 
@@ -135,13 +135,26 @@ class DeviceMonitorTests(unittest.TestCase):
         device.status = lambda: GOOD
         replies: queue.Queue = queue.Queue()
         self.monitor.actions.put(
-            ("send", "Power Off", replies)
+            ("send", "Power Off", replies, time.monotonic() + 10)
         )
-        self.monitor.actions.put(("stop", None, None))
+        self.monitor.actions.put(("stop", None, None, None))
         self._run_loop(device)
 
         self.assertTrue(replies.get_nowait().ok)
         self.assertEqual(device.set_value_calls, [("201", True)])
+
+    def test_expired_queued_send_is_skipped(self) -> None:
+        device = FakeDevice()
+        device.status = lambda: GOOD
+        replies: queue.Queue = queue.Queue()
+        self.monitor.actions.put(
+            ("send", "Power Off", replies, time.monotonic() - 1)
+        )
+        self.monitor.actions.put(("stop", None, None, None))
+        self._run_loop(device)
+
+        self.assertEqual(device.set_value_calls, [])
+        self.assertFalse(replies.get_nowait().ok)
 
     def test_half_closed_socket_is_reopened_before_ir_send(self) -> None:
         ours, theirs = socket.socketpair()
